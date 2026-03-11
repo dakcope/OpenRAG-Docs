@@ -1,0 +1,162 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: mvp_postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "55432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: mvp_rabbitmq
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MGMT_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  tika:
+    image: apache/tika:2.9.2.1
+    container_name: mvp_tika
+    ports:
+      - "${TIKA_PORT:-9998}:9998"
+
+  opensearch:
+    image: opensearchproject/opensearch:2.14.0
+    container_name: mvp_opensearch
+    environment:
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g
+      - DISABLE_INSTALL_DEMO_CONFIG=true
+      - DISABLE_SECURITY_PLUGIN=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+      - ./docker/opensearch/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro
+    ports:
+      - "${OPENSEARCH_PORT:-9200}:9200"
+      - "${OPENSEARCH_METRICS_PORT:-9600}:9600"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200 >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+
+  dashboards:
+    image: opensearchproject/opensearch-dashboards:2.14.0
+    container_name: mvp_dashboards
+    environment:
+      OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+    ports:
+      - "${DASHBOARDS_PORT:-5601}:5601"
+    depends_on:
+      opensearch:
+        condition: service_healthy
+
+  migrator:
+    build: ./services/api
+    container_name: mvp_migrator
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build: ./services/api
+    container_name: mvp_api
+    ports:
+      - "8000:8000"
+    environment:
+      DOCS_ROOT: /data/docs
+      PREVIEW_CACHE_DIR: /data/previews
+      CONVERTER_URL: http://converter:8080
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      OPENSEARCH_URL: http://opensearch:9200
+      OPENSEARCH_USER: ${OPENSEARCH_USER:-}
+      OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:-}
+      RABBITMQ_URL: ${RABBITMQ_URL}
+      TIKA_URL: ${TIKA_URL}
+    volumes:
+      - C:/docsarhive:/data/docs:ro
+      - previews_data:/data/previews
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      opensearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  worker:
+    build: ./services/worker
+    container_name: mvp_worker
+    restart: unless-stopped
+    environment:
+      DOCS_ROOT: /data/docs
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      TIKA_URL: http://tika:9998
+      OPENSEARCH_URL: http://opensearch:9200
+      OPENSEARCH_USER: ${OPENSEARCH_USER:-}
+      OPENSEARCH_PASSWORD: ${OPENSEARCH_PASSWORD:-}
+      REINDEX: ${REINDEX:-false}
+      WORKER_INTERVAL_SECONDS: ${WORKER_INTERVAL_SECONDS}
+      WORKER_RUN_ONCE: ${WORKER_RUN_ONCE}
+    volumes:
+      - C:/docsarhive:/data/docs:ro
+      - previews_data:/data/previews
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      tika:
+        condition: service_started
+      opensearch:
+        condition: service_healthy
+
+  web:
+    build: ./services/web
+    container_name: mvp_web
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_BASE: http://localhost:8000
+      NEXT_PUBLIC_WORKER_INTERVAL_SECONDS: ${WORKER_INTERVAL_SECONDS}
+
+  converter:
+    build: ./services/converter
+    container_name: mvp_converter
+    environment:
+      DOCS_ROOT: /data/docs
+      PREVIEW_CACHE_DIR: /data/previews
+    volumes:
+      - C:/docsarhive:/data/docs:ro
+      - previews_data:/data/previews
+
+volumes:
+  postgres_data:
+  opensearch_data:
+  previews_data:

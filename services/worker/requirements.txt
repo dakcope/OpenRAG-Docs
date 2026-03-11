@@ -1,0 +1,6 @@
+SQLAlchemy>=2
+psycopg2-binary
+alembic
+python-dotenv
+requests
+opensearch-py
